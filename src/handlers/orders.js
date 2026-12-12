@@ -1,5 +1,5 @@
 import { ActionRowBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
-import { getOrder, claimOrder, cancelOrder, withdrawOrder, editOpenOrder, setOrderChannelInfo } from '../db/db.js';
+import { getOrder, claimOrder, cancelOrder, withdrawOrder, editOrderByBooker, setOrderChannelInfo } from '../db/db.js';
 import { buildOrderMessage, formatChannelInfo } from '../lib/orderView.js';
 import { checkRole } from '../lib/permissions.js';
 import { syncBulletin } from '../lib/bulletin.js';
@@ -56,10 +56,12 @@ async function take(interaction, order) {
   syncBulletin(interaction.client, updated.guild_id, [weekKeyOf(updated)]);
 }
 
-// ---------- 編輯（僅預約人、僅待接單時） ----------
+// ---------- 編輯（僅預約人） ----------
+// 待接單：全部可改。已媒合：時間與地圖已鎖定，若要改就會退回待接單重新開單；只改頻道／備註則維持媒合。
 async function edit(interaction, order) {
   if (interaction.user.id !== order.booker_id) return deny(interaction, '只有預約人可以編輯這張預約單。');
-  if (order.status !== 'open') return deny(interaction, `這張預約單${STATUS_TEXT[order.status]}，無法編輯。若要改時間，請先取消後重新預約，或請接單人退單。`);
+  if (order.status !== 'open' && order.status !== 'matched') return deny(interaction, `這張預約單${STATUS_TEXT[order.status]}，無法編輯。`);
+  if (order.status === 'matched' && order.start_ts <= Date.now()) return deny(interaction, '這張預約單的時間已經到了，無法編輯。');
 
   const whenInput = new TextInputBuilder()
     .setCustomId('when')
@@ -71,7 +73,7 @@ async function edit(interaction, order) {
     .setValue(formatMonthDayTime(new Date(order.start_ts)));
   const modal = new ModalBuilder()
     .setCustomId(`order:editmodal:${order.id}`)
-    .setTitle(`編輯預約單 #${order.id}`)
+    .setTitle(order.status === 'matched' ? `編輯 #${order.id}（改時間／地圖會重新開單）` : `編輯預約單 #${order.id}`)
     .addComponents(
       new ActionRowBuilder().addComponents(whenInput),
       ...detailInputs({ map: order.map_name, channelInfo: order.channel_info ?? '', note: order.note ?? '' })
@@ -81,9 +83,9 @@ async function edit(interaction, order) {
 
 export async function handleEditModal(interaction) {
   const id = Number(interaction.customId.split(':')[2]);
-  const order = getOrder(id);
-  if (!order) return deny(interaction, '找不到這張預約單。');
-  if (interaction.user.id !== order.booker_id) return deny(interaction, '只有預約人可以編輯這張預約單。');
+  const before = getOrder(id);
+  if (!before) return deny(interaction, '找不到這張預約單。');
+  if (interaction.user.id !== before.booker_id) return deny(interaction, '只有預約人可以編輯這張預約單。');
 
   const whenText = interaction.fields.getTextInputValue('when');
   const startTs = parseMonthDayTime(whenText);
@@ -92,12 +94,30 @@ export async function handleEditModal(interaction) {
   const { mapName, channelInfo, note } = readDetails(interaction);
   if (!mapName) return deny(interaction, '地圖不能是空白。');
 
-  if (!editOpenOrder(id, interaction.user.id, { startTs, mapName, channelInfo, note })) {
+  const result = editOrderByBooker(id, interaction.user.id, { startTs, mapName, channelInfo, note });
+  if (!result.ok) {
     const latest = getOrder(id);
     return deny(interaction, `這張預約單${STATUS_TEXT[latest.status] ?? '已無法編輯'}，無法編輯。`);
   }
+
+  const updated = getOrder(id);
   // 編輯視窗是從預約單訊息上的按鈕開啟的，所以可以直接原地更新那則訊息。
-  return interaction.update(buildOrderMessage(getOrder(id)));
+  await interaction.update(buildOrderMessage(updated));
+
+  if (result.reopened) {
+    // 時間或地圖變了 → 原接單人的承諾失效，單子重新開放，佈告欄舊的那週（以及新的那週）都要更新。
+    await notify(
+      interaction,
+      `🔄 <@${before.booker_id}> 修改了預約單 #${id} 的時間或地圖，單子已重新開放接單。<@${result.previousTakerId}> 你原本的接單已失效，若仍可配合請重新按「接單」。`,
+      [before.booker_id, result.previousTakerId]
+    ).catch((err) => console.error('[edit] 通知失敗:', err));
+    syncBulletin(interaction.client, updated.guild_id, [weekKeyOf(before), weekKeyOf(updated)]);
+  } else if (result.wasMatched && result.changed) {
+    await notify(interaction, `📣 <@${before.booker_id}> 更新了預約單 #${id} 的頻道／備註，<@${before.taker_id}> 請留意。`, [before.booker_id, before.taker_id]).catch((err) =>
+      console.error('[edit] 通知失敗:', err)
+    );
+    syncBulletin(interaction.client, updated.guild_id, [weekKeyOf(updated)]);
+  }
 }
 
 // ---------- 取消（僅預約人；待接單或已媒合皆可） ----------

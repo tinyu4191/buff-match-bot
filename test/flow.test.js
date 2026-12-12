@@ -6,8 +6,9 @@ const dbm = await import('../src/db/db.js');
 const { syncBulletin, buildBulletinPayload } = await import('../src/lib/bulletin.js');
 const { runScan } = await import('../src/lib/scan.js');
 const { buildOrderMessage } = await import('../src/lib/orderView.js');
-const { handleOrderButton, handleChannelModal } = await import('../src/handlers/orders.js');
+const { handleOrderButton, handleChannelModal, handleEditModal } = await import('../src/handlers/orders.js');
 const { buildStartTs } = await import('../src/lib/timeUtils.js');
+const { formatMonthDayTime } = await import('../src/lib/weekUtils.js');
 
 // ---------- 假的 Discord client / channel ----------
 function fakeChannel(id) {
@@ -243,7 +244,7 @@ test('按鈕流程：接單（先點先贏）→ 設定頻道 → 退單 → 重
   assert.match(text(await press('take', 'T1')), /已經被取消/);
 });
 
-test('編輯按鈕：只有預約人、只有待接單時能開啟視窗', async () => {
+test('編輯按鈕：只有預約人能開視窗；待接單與已媒合都可，終態不行', async () => {
   const G = 'g4';
   const ch = fakeChannel('book4');
   const client = fakeClient(ch);
@@ -257,9 +258,71 @@ test('編輯按鈕：只有預約人、只有待接單時能開啟視窗', async
   assert.match((await press('X')).replied.content, /只有預約人/);
   const ok = await press('B');
   const json = ok.modal.toJSON();
-  const ids = json.components.map((r) => r.components[0].custom_id);
-  assert.deepEqual(ids, ['when', 'map', 'channel', 'note']);
+  assert.deepEqual(json.components.map((r) => r.components[0].custom_id), ['when', 'map', 'channel', 'note']);
   assert.equal(json.components[1].components[0].value, '地圖', '預填原值');
+  assert.doesNotMatch(json.title, /重新開單/);
+
   dbm.claimOrder(id, 'T', Date.now());
-  assert.match((await press('B')).replied.content, /已經有人接單/);
+  const matched = await press('B');
+  assert.match(matched.modal.toJSON().title, /改時間／地圖會重新開單/, '已媒合時提醒會重新開單');
+  assert.match((await press('T')).replied.content, /只有預約人/, '接單人不能編輯');
+
+  dbm.cancelOrder(id, 'B');
+  assert.match((await press('B')).replied.content, /已經被取消/);
+});
+
+test('編輯送出（已媒合）：改時間 → 退回待接單、@ 原接單人、佈告欄新舊兩週同步；只改頻道 → 維持媒合', async () => {
+  const G = 'g5';
+  const ch = fakeChannel('book5');
+  const bul = fakeChannel('bul5');
+  const client = fakeClient(ch, bul);
+  dbm.setGuildChannel(G, 'bulletin_channel_id', 'bul5');
+  dbm.addRole(G, 'taker', 'roleT');
+
+  // 真實預約單的時間都是整分鐘（由 HH:MM 輸入），測試資料也取整分鐘
+  const startTs = Math.floor((Date.now() + 3 * 3600_000) / 60_000) * 60_000;
+  const id = dbm.createOrder({ guildId: G, channelId: 'book5', bookerId: 'B', startTs, mapName: '地圖', channelInfo: '5', now: 0 });
+  const msg = await ch.send(buildOrderMessage(dbm.getOrder(id)));
+  dbm.setOrderMessageId(id, msg.id);
+  dbm.claimOrder(id, 'T', Date.now());
+  await syncBulletin(client, G, [], new Date());
+  assert.match([...bul.store.values()][0].embeds[0].description, /<@B> ⇄ <@T>/);
+
+  const submit = async (fields) => {
+    const it = fakeInteraction(client, ch, msg, { customId: `order:editmodal:${id}`, userId: 'B', guildId: G });
+    it.fields.getTextInputValue = (k) => fields[k] ?? '';
+    await handleEditModal(it);
+    await wait();
+    return it.out;
+  };
+  const cur = dbm.getOrder(id);
+  const whenOf = (ts) => formatMonthDayTime(new Date(ts));
+
+  // 只改頻道與備註：仍是已媒合，通知接單人，佈告欄顯示新頻道
+  let out = await submit({ when: whenOf(cur.start_ts), map: '地圖', channel: '88', note: '帶藥水' });
+  assert.equal(dbm.getOrder(id).status, 'matched');
+  assert.equal(dbm.getOrder(id).taker_id, 'T');
+  assert.equal(out.updated.embeds[0].data.title, '✅ 預約成功，已有人接單');
+  const chanPing = ch.sent.find((p) => p.content?.includes('更新了預約單') && p.content.includes('頻道／備註'));
+  assert.ok(chanPing.allowedMentions.users.includes('T'));
+  assert.match([...bul.store.values()][0].embeds[0].description, /CH88/);
+
+  // 完全沒變：不重複通知
+  const pingsBefore = ch.sent.length;
+  await submit({ when: whenOf(cur.start_ts), map: '地圖', channel: '88', note: '帶藥水' });
+  assert.equal(ch.sent.length, pingsBefore, '沒有實際變動就不發通知');
+
+  // 改地圖：退回待接單，原接單人被 @，佈告欄清空
+  out = await submit({ when: whenOf(cur.start_ts), map: '新地圖', channel: '88', note: '帶藥水' });
+  const after = dbm.getOrder(id);
+  assert.equal(after.status, 'open');
+  assert.equal(after.taker_id, null);
+  assert.equal(out.updated.embeds[0].data.title, '📋 預約單 · 等待接單');
+  assert.equal(out.updated.components[0].components[0].data.label, '接單');
+  const reopenPing = ch.sent.find((p) => p.content?.includes('已重新開放接單'));
+  assert.ok(reopenPing.content.includes('<@T>') && reopenPing.allowedMentions.users.includes('T'));
+  assert.match([...bul.store.values()][0].content, /尚無預約/);
+
+  // 重新開放後 T 或別人可再接
+  assert.equal(dbm.claimOrder(id, 'T', Date.now()), true);
 });

@@ -59,6 +59,7 @@ export function buildOrderMessage(order) {
     components.push(
       new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId(`order:chan:${order.id}`).setLabel('設定頻道').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(`order:edit:${order.id}`).setLabel('編輯').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`order:withdraw:${order.id}`).setLabel('退單').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`order:cancel:${order.id}`).setLabel('取消預約').setStyle(ButtonStyle.Danger)
       )

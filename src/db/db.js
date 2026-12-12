@@ -99,16 +99,40 @@ export function cancelOrder(id, bookerId) {
   );
 }
 
-/** 編輯：僅限預約者且單子仍為 open。 */
-export function editOpenOrder(id, bookerId, { startTs, mapName, channelInfo, note }) {
-  return (
-    db
-      .prepare(
-        `UPDATE orders SET start_ts = ?, map_name = ?, channel_info = ?, note = ?
-         WHERE id = ? AND booker_id = ? AND status = 'open'`
-      )
-      .run(startTs, mapName, channelInfo ?? null, note ?? null, id, bookerId).changes === 1
-  );
+/**
+ * 預約人編輯（單一交易，保證判斷與寫入之間不會被別人接單／退單插隊）：
+ * - open：自由修改所有欄位。
+ * - matched（時間未到）：時間與地圖已被接單人鎖定。
+ *     · 時間或地圖有改 → 單子退回 open、清掉接單人，等於重新開單（回傳 reopened + previousTakerId）。
+ *     · 只改頻道／備註 → 維持已媒合（回傳 changed 表示有沒有實際變動）。
+ * 其他狀態、非預約人一律失敗。
+ */
+export function editOrderByBooker(id, bookerId, { startTs, mapName, channelInfo, note }, now = Date.now()) {
+  const nextChannel = channelInfo ?? null;
+  const nextNote = note ?? null;
+  return db.transaction(() => {
+    const o = getOrder(id);
+    if (!o || o.booker_id !== bookerId) return { ok: false };
+
+    if (o.status === 'open') {
+      db.prepare(`UPDATE orders SET start_ts = ?, map_name = ?, channel_info = ?, note = ? WHERE id = ?`).run(startTs, mapName, nextChannel, nextNote, id);
+      return { ok: true, wasMatched: false, reopened: false, changed: true, previousTakerId: null };
+    }
+
+    if (o.status === 'matched' && o.start_ts > now) {
+      const termsChanged = o.start_ts !== startTs || o.map_name !== mapName;
+      if (termsChanged) {
+        db.prepare(
+          `UPDATE orders SET start_ts = ?, map_name = ?, channel_info = ?, note = ?, status = 'open', taker_id = NULL WHERE id = ?`
+        ).run(startTs, mapName, nextChannel, nextNote, id);
+        return { ok: true, wasMatched: true, reopened: true, changed: true, previousTakerId: o.taker_id };
+      }
+      const changed = (o.channel_info ?? null) !== nextChannel || (o.note ?? null) !== nextNote;
+      if (changed) db.prepare(`UPDATE orders SET channel_info = ?, note = ? WHERE id = ?`).run(nextChannel, nextNote, id);
+      return { ok: true, wasMatched: true, reopened: false, changed, previousTakerId: null };
+    }
+    return { ok: false };
+  })();
 }
 
 /** 設定遊戲頻道：預約者或接單者、單子為 matched 時可用。 */

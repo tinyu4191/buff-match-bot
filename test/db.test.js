@@ -49,14 +49,66 @@ test('取消：只有預約人；待接單與已媒合都可，之後不可再�
   assert.equal(dbm.getOrder(id2).status, 'cancelled');
 });
 
-test('編輯：只有預約人且僅限 open', () => {
+test('編輯（待接單）：只有預約人，所有欄位都能改', () => {
   const id = newOrder();
   const patch = { startTs: FUTURE + 1000, mapName: '新地圖', channelInfo: '88', note: 'hi' };
-  assert.equal(dbm.editOpenOrder(id, 'A', patch), false);
-  assert.equal(dbm.editOpenOrder(id, 'booker', patch), true);
-  assert.equal(dbm.getOrder(id).map_name, '新地圖');
-  dbm.claimOrder(id, 'A', NOW);
-  assert.equal(dbm.editOpenOrder(id, 'booker', patch), false);
+  assert.equal(dbm.editOrderByBooker(id, 'A', patch, NOW).ok, false);
+  const r = dbm.editOrderByBooker(id, 'booker', patch, NOW);
+  assert.deepEqual(r, { ok: true, wasMatched: false, reopened: false, changed: true, previousTakerId: null });
+  const o = dbm.getOrder(id);
+  assert.equal(o.map_name, '新地圖');
+  assert.equal(o.start_ts, FUTURE + 1000);
+  assert.equal(o.status, 'open');
+});
+
+test('編輯（已媒合）：改時間或地圖 → 退回待接單、清掉接單人，並回報原接單人', () => {
+  const id = newOrder({ channelInfo: '5', note: 'old' });
+  dbm.claimOrder(id, 'T', NOW);
+
+  const r1 = dbm.editOrderByBooker(id, 'booker', { startTs: FUTURE + 5000, mapName: '地圖', channelInfo: '5', note: 'old' }, NOW);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.reopened, true);
+  assert.equal(r1.previousTakerId, 'T');
+  let o = dbm.getOrder(id);
+  assert.equal(o.status, 'open');
+  assert.equal(o.taker_id, null);
+  assert.equal(o.start_ts, FUTURE + 5000);
+
+  // 重新開放後別人（或原接單人）可以再接，這次改地圖
+  assert.equal(dbm.claimOrder(id, 'T2', NOW), true);
+  const r2 = dbm.editOrderByBooker(id, 'booker', { startTs: FUTURE + 5000, mapName: '另一張地圖', channelInfo: '5', note: 'old' }, NOW);
+  assert.equal(r2.reopened, true);
+  assert.equal(r2.previousTakerId, 'T2');
+  assert.equal(dbm.getOrder(id).status, 'open');
+});
+
+test('編輯（已媒合）：只改頻道／備註 → 維持已媒合；完全沒變就回報 changed=false', () => {
+  const id = newOrder({ channelInfo: '5', note: 'old' });
+  dbm.claimOrder(id, 'T', NOW);
+  const same = { startTs: FUTURE, mapName: '地圖', channelInfo: '5', note: 'old' };
+
+  const noop = dbm.editOrderByBooker(id, 'booker', same, NOW);
+  assert.deepEqual(noop, { ok: true, wasMatched: true, reopened: false, changed: false, previousTakerId: null });
+
+  const r = dbm.editOrderByBooker(id, 'booker', { ...same, channelInfo: '88', note: 'new' }, NOW);
+  assert.equal(r.ok, true);
+  assert.equal(r.reopened, false);
+  assert.equal(r.changed, true);
+  const o = dbm.getOrder(id);
+  assert.equal(o.status, 'matched');
+  assert.equal(o.taker_id, 'T');
+  assert.equal(o.channel_info, '88');
+  assert.equal(o.note, 'new');
+});
+
+test('編輯：已開始、已取消、已過期的單不能編輯；非預約人不能編輯已媒合的單', () => {
+  const id = newOrder();
+  dbm.claimOrder(id, 'T', NOW);
+  const patch = { startTs: FUTURE + 1, mapName: 'x', channelInfo: null, note: null };
+  assert.equal(dbm.editOrderByBooker(id, 'T', patch, NOW).ok, false, '接單人不能編輯');
+  assert.equal(dbm.editOrderByBooker(id, 'booker', patch, FUTURE + 1).ok, false, '時間已到');
+  dbm.cancelOrder(id, 'booker');
+  assert.equal(dbm.editOrderByBooker(id, 'booker', patch, NOW).ok, false, '已取消');
 });
 
 test('設定頻道：僅當事人且已媒合', () => {
